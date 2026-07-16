@@ -104,12 +104,15 @@ def supported_format(src_file: Path) -> bool:
 
 def convert_directory(dbcon, working_directory: Path, args: argparse.Namespace):
 
-    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory]
+    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory.name]
+    working_directory = working_directory if working_directory.is_dir() else working_directory.parent
 
     current_file_counter = 0
     for src_file in file_list:
         current_file_counter += 1
+
         src_file = working_directory / src_file
+
         if not supported_format(src_file): continue
 
         print(f"\n[{current_file_counter}/{len(file_list)}]")
@@ -147,7 +150,8 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
             "-i", input,
 
             "-map", "0",
-            "-map", f"0:a:{target_stream}", 
+            "-map", "-0:t",
+            "-map", f"0:a:{target_stream}",
 
             "-c", "copy",
 
@@ -163,8 +167,11 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
             "ffmpeg",
             "-hide_banner", "-loglevel", "error", "-stats",
             "-i", input,
+
             "-map", "0",
-            "-map", f"0:a:{target_stream}", 
+            "-map", "-0:t",
+            "-map", f"0:a:{target_stream}",
+
             "-c", "copy",
             "-f", "null", "-"
         ]
