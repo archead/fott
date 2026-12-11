@@ -2,9 +2,39 @@ import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w
 from pathlib import Path
 from importlib.resources import files
 
+from rich.console import Console
+from rich.syntax import Syntax
+from rich.table import Table
+from rich.rule import Rule
+
 STREAM_TITLE = "Stereo (Boosted Dialogue)"
 SUPPORTED_EXTENSIONS = [".mkv", ".mp4"]
 ARCHIVE_FOLDER_NAME = "fott_archive"
+
+console = Console(highlight=False)
+
+def _symbols() -> dict[str, str]:
+    """Unicode status symbols, or ASCII ones when the output encoding can't show them (e.g. cp1252 when redirected on Windows)."""
+    fancy = {"info": "•", "ok": "✔", "warn": "!", "err": "✖", "skip": "⏭"}
+    try:
+        "".join(fancy.values()).encode(console.encoding)
+        return fancy
+    except (UnicodeEncodeError, LookupError):
+        return {"info": "*", "ok": "+", "warn": "!", "err": "x", "skip": ">"}
+
+SYM = _symbols()
+
+def info(msg: str):
+    console.print(f"[cyan]{SYM['info']}[/] {msg}")
+
+def success(msg: str):
+    console.print(f"[green]{SYM['ok']}[/] {msg}")
+
+def warn(msg: str):
+    console.print(f"[yellow]{SYM['warn']}[/] [yellow]{msg}[/]")
+
+def error(msg: str):
+    console.print(f"[red]{SYM['err']}[/] [red]{msg}[/]")
 
 def main():
     args = init_args()
@@ -19,22 +49,28 @@ def main():
         show_config(Path(config_path))
         return
 
-    if args.verbose: print("\n[Starting fott...]")
     db_path = Path(config["database"]["path"])
     dbcon = init_db(db_path)
-    if args.verbose: print("[Loaded Database]:", db_path)
+    if args.verbose:
+        console.print(f"[dim]Database: {db_path}[/]", soft_wrap=True)
 
     target = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
     if not target.exists():
-        print("[Error]: Path not found:", target)
+        error(f"Path not found: {target}")
         return
     video_files = collect_files(target)
 
     if not video_files:
-        print("No supported video files found in", target, f"(looking for {', '.join(SUPPORTED_EXTENSIONS)})")
+        warn(f"No supported video files found in {target} (looking for {', '.join(SUPPORTED_EXTENSIONS)})")
         return
 
-    if args.force: print("[Forced Conversion Enabled]")
+    mode = "Scanning" if args.scan else "Dry run of" if args.dry else "Converting"
+    noun = "file" if len(video_files) == 1 else "files"
+    console.print(Rule(f"[bold]fott[/] · {mode} {len(video_files)} {noun}", style="cyan"))
+    if args.verbose:
+        console.print(f"[dim]Target: {target.absolute()}[/]", soft_wrap=True)
+    if args.force:
+        warn("Force enabled: previously converted files will be converted again")
 
     if args.scan: scan_directory(dbcon, video_files)
     else: convert_directory(dbcon, video_files, args)
@@ -48,9 +84,8 @@ def collect_files(target: Path) -> list[Path]:
     return [p for p in candidates if p.suffix.lower() in SUPPORTED_EXTENSIONS]
 
 def show_config(config_path: Path):
-    print("[Current Config]:", config_path, "\n")
-    with open(config_path, "r") as f:
-        print(f.read())
+    console.print(f"[bold]Config:[/] {config_path}\n", soft_wrap=True)
+    console.print(Syntax(config_path.read_text(encoding="utf-8"), "toml", theme="ansi_dark", background_color="default"))
 
 def load_config():
     data = (files("fott") / "config.toml").read_text()
@@ -94,46 +129,50 @@ def set_config_path(config, config_path: Path):
 
     base_config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
 
-    print("[Config Path Set]:", config_path)
+    success(f"Config path set to {config_path}")
+
+def file_header(index: int, total: int, src_file: Path):
+    console.print()
+    console.print(f"[cyan]\\[{index}/{total}][/] [bold]{src_file.name}[/]")
 
 def scan_directory(dbcon, video_files: list[Path]):
-    for src_file in video_files:
-        print("\n[Current File]:", src_file.name)
+    for index, src_file in enumerate(video_files, start=1):
+        file_header(index, len(video_files), src_file)
         if previously_converted(dbcon, src_file): continue
 
         streams = ffprobe_to_json(src_file).get("streams")
         for s in streams:
             if s.get("tags").get("title") == STREAM_TITLE:
-                print("[Stream Found]: Added to database\n")
+                success("Converted stream found, added to database")
                 mark_done(dbcon, src_file)
 
 def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace):
-    for current_file_counter, src_file in enumerate(video_files, start=1):
-        print(f"\n[{current_file_counter}/{len(video_files)}]")
-        print("[Current file]:\n\t", src_file)
+    for index, src_file in enumerate(video_files, start=1):
+        file_header(index, len(video_files), src_file)
 
         if not args.force and previously_converted(dbcon, src_file):
             continue
 
         full_path = src_file.absolute()
 
-        info = ffprobe_to_json(full_path)
-        target_stream = check_for_candidates(info)
+        probe = ffprobe_to_json(full_path)
+        target_stream = check_for_candidates(probe)
 
         output_file = Path(src_file)
         output_file = output_file.with_name(output_file.stem + "_converted.mkv")
-        print("[Creating]:\n\t", output_file.name)
+        info(f"Converting audio stream #{target_stream} to stereo")
 
-        stream_count = len(info["streams"])
+        stream_count = len(probe["streams"])
         result = convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
 
         if result:
             if args.dry:
-                print("[Dry run] No file created, original left in place")
+                success("Dry run passed [dim](no file created, original left in place)[/]")
             elif output_file.exists():
                 archive_file(src_file)
                 output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
                 mark_done(dbcon, output_file, src_file)
+                success(f"Done: {output_file.name}")
 
 def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
     if not dry_run:
@@ -179,7 +218,7 @@ def archive_file(src_file_path: Path):
 
     dst = archive_folder / src_file_path.name
     shutil.move(src_file_path, dst)
-    print("[Archived]:\n\t", src_file_path, "to", ARCHIVE_FOLDER_NAME)
+    console.print(f"[dim]  Original moved to {ARCHIVE_FOLDER_NAME}/{src_file_path.name}[/]")
 
 def ffprobe_to_json(file_path: Path):
     cmd = [
@@ -195,48 +234,39 @@ def ffprobe_to_json(file_path: Path):
 
 def check_for_candidates(stream_info):
     streams = stream_info["streams"]
-    stream_count = len([s for s in streams if s.get("channels") == 6])
 
-    target_stream = 0 # default stream if no other candidates exist
+    candidates = []
+    for audio_index, s in enumerate(streams):
+        if (s.get("channels") or 0) < 6:
+            continue
+        tags = s.get("tags", {})
+        candidates.append({
+            "index": audio_index,
+            "title": tags.get("title", "-"),
+            "lang": tags.get("language", "-"),
+            "codec": s.get("codec_name", "-"),
+            "channels": s.get("channel_layout") or str(s.get("channels")),
+        })
 
-    if stream_count > 1:
-        print("\nMultiple candidates detected, please choose target stream:\n")
+    if len(candidates) <= 1:
+        return 0 # default stream if no other candidates exist
 
-        candidates = []
+    table = Table(title="Multiple 5.1 streams found", title_justify="left", title_style="bold")
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("Title")
+    table.add_column("Language")
+    table.add_column("Codec", style="dim")
+    table.add_column("Channels", style="dim")
+    for c in candidates:
+        table.add_row(str(c["index"]), c["title"], c["lang"], c["codec"], c["channels"])
+    console.print(table)
 
-        for audio_index, s in enumerate(streams):
-            if s.get("channels") < 6:
-                continue
-
-            tags = s.get("tags", {})
-            stream_details = {
-                "index": audio_index,
-                "title": tags.get("title", "missing info"),
-                "lang": tags.get("language", "missing info")
-            }
-            candidates.append(stream_details)
-
-        valid_options = [o["index"] for o in candidates]
-
-        while True:
-            for candidate in candidates:
-                print(
-                    "Stream #[", candidate["index"], "] :",
-                    "\nTitle: ", candidate["title"],
-                    "\nLanguage: ", candidate["lang"], "\n",
-                    sep=""
-                )
-
-            input_str = "Select Stream #"+ str(valid_options) + ":"
-            user_defined_target = int(input(input_str))
-
-            if user_defined_target in valid_options:
-                target_stream = user_defined_target
-                break
-            else:
-                print("Please select valid Stream # []")
-
-    return target_stream
+    valid_options = [c["index"] for c in candidates]
+    while True:
+        user_defined_target = int(console.input(f"Select stream [cyan]{valid_options}[/]: "))
+        if user_defined_target in valid_options:
+            return user_defined_target
+        error(f"Please choose one of {valid_options}")
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -261,15 +291,10 @@ def previously_converted(dbcon, out_path: Path) -> bool:
     stats = out_path.stat()
     params = (str(out_path), stats.st_size, stats.st_mtime_ns)
     res = dbcon.execute( "SELECT converted_at FROM fott WHERE out_path=? AND out_size=? AND out_mtime_ns=?", params )
-    rows = res.fetchall()
+    row = res.fetchone()
 
-    if rows:
-        print("[Warning]: File previously converted, skipping...")
-
-        for (converted_at,) in rows:
-            print("\tConversion Timestamp:", converted_at)
-            print("\tUse [-f] or [--force] to overwrite this!")
-
+    if row:
+        warn(f"Already converted on {row[0]}, skipping [dim](use -f to convert again)[/]")
         return True
 
     return False
