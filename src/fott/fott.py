@@ -1,5 +1,6 @@
-import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w, time
+import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w, time, threading
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from importlib.resources import files
 
@@ -8,6 +9,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.rule import Rule
 from rich.prompt import IntPrompt
+from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
 
 STREAM_TITLE = "Stereo (Boosted Dialogue)"
 SUPPORTED_EXTENSIONS = [".mkv", ".mp4"]
@@ -183,12 +185,12 @@ class SkipFile(Exception):
         self.result_key = result_key
 
 def run_batch(video_files: list[Path], process) -> Counter:
-    """Run process(src_file) -> result key for each file, so one bad file doesn't stop the batch."""
+    """Run process(src_file, index, total) -> result key for each file, so one bad file doesn't stop the batch."""
     results = Counter()
     for index, src_file in enumerate(video_files, start=1):
         file_header(index, len(video_files), src_file)
         try:
-            results[process(src_file)] += 1
+            results[process(src_file, index, len(video_files))] += 1
         except SkipFile as e:
             warn(str(e))
             results[e.result_key] += 1
@@ -208,7 +210,7 @@ def run_batch(video_files: list[Path], process) -> Counter:
     return results
 
 def scan_directory(dbcon, video_files: list[Path]) -> Counter:
-    def process(src_file: Path) -> str:
+    def process(src_file: Path, index: int, total: int) -> str:
         if previously_converted(dbcon, src_file):
             return "skipped"
 
@@ -223,7 +225,7 @@ def scan_directory(dbcon, video_files: list[Path]) -> Counter:
     return run_batch(video_files, process)
 
 def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) -> Counter:
-    def process(src_file: Path) -> str:
+    def process(src_file: Path, index: int, total: int) -> str:
         if not args.force and previously_converted(dbcon, src_file):
             return "skipped"
 
@@ -235,11 +237,16 @@ def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) 
         info(f"Converting audio stream #{target_stream} to stereo")
 
         stream_count = len(probe["streams"])
+        duration = float(probe.get("format", {}).get("duration") or 0) or None
         try:
-            convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
+            with conversion_progress(index, total, duration) as on_progress:
+                convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry, on_progress)
         except BaseException:
             # Don't leave a half-written file behind on failure or Ctrl+C
-            output_file.unlink(missing_ok=True)
+            try:
+                output_file.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
         if args.dry:
@@ -254,11 +261,35 @@ def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) 
 
     return run_batch(video_files, process)
 
-def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
+@contextmanager
+def conversion_progress(index: int, total: int, duration: float | None):
+    """Show a bar for the current file and one for the whole batch; yields a callback taking seconds processed."""
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeRemainingColumn(compact=True),
+        TextColumn("[dim]{task.fields[speed]}[/]"),
+        console=console,
+        transient=True,
+    )
+    file_task = progress.add_task("  This file", total=duration, speed="")
+    overall_task = progress.add_task("  Overall  ", total=total, completed=index - 1, speed=f"{index}/{total}")
+
+    def on_progress(seconds: float, speed: str):
+        progress.update(file_task, completed=seconds, speed=speed)
+        if duration:
+            progress.update(overall_task, completed=index - 1 + min(seconds / duration, 1))
+
+    with progress:
+        yield on_progress
+
+def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False, on_progress=None):
     if not dry_run:
         cmd = [
             "ffmpeg",
-            "-hide_banner", "-loglevel", "error", "-stats",
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-nostats", "-progress", "pipe:1",
 
             "-i", input,
 
@@ -278,7 +309,8 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
     else:
         cmd = [
             "ffmpeg",
-            "-hide_banner", "-loglevel", "error", "-stats",
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-nostats", "-progress", "pipe:1",
             "-i", input,
 
             "-map", "0",
@@ -289,8 +321,34 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
             "-f", "null", "-"
         ]
 
-    result = subprocess.run(cmd, check=True)
-    return result
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+
+    # Drain stderr on a thread so a chatty ffmpeg can't block on a full pipe
+    stderr_lines = []
+    stderr_reader = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+    stderr_reader.start()
+
+    try:
+        # -progress writes key=value lines; out_time_us is how far into the file ffmpeg is
+        speed = ""
+        for line in proc.stdout:
+            key, _, value = line.strip().partition("=")
+            if key == "speed":
+                speed = value if value != "N/A" else ""
+            elif key in ("out_time_us", "out_time_ms") and value.isdigit() and on_progress:
+                on_progress(int(value) / 1_000_000, speed)
+        proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        stderr_reader.join(timeout=5)
+
+    if proc.returncode != 0:
+        # Windows reports negative exit codes as unsigned 32-bit values
+        returncode = proc.returncode - 2**32 if proc.returncode >= 2**31 else proc.returncode
+        raise subprocess.CalledProcessError(returncode, cmd, stderr="".join(stderr_lines))
 
 def archive_file(src_file_path: Path):
     archive_folder = src_file_path.parent / ARCHIVE_FOLDER_NAME
@@ -305,6 +363,7 @@ def ffprobe_to_json(file_path: Path):
             "ffprobe",
             "-v", "error",
             "-show_streams",
+            "-show_format",
             "-select_streams", "a",
             "-print_format", "json",
             file_path
