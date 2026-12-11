@@ -1,19 +1,48 @@
-import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w
+import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w, time, threading
+from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from importlib.resources import files
+
+from rich.console import Console
+from rich.syntax import Syntax
+from rich.table import Table
+from rich.rule import Rule
+from rich.prompt import IntPrompt
+from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
 
 STREAM_TITLE = "Stereo (Boosted Dialogue)"
 SUPPORTED_EXTENSIONS = [".mkv", ".mp4"]
 ARCHIVE_FOLDER_NAME = "fott_archive"
 
-def main():
-    print("\n[Starting fott...]")
+console = Console(highlight=False)
 
+def _symbols() -> dict[str, str]:
+    """Unicode status symbols, or ASCII ones when the output encoding can't show them (e.g. cp1252 when redirected on Windows)."""
+    fancy = {"info": "•", "ok": "✔", "warn": "!", "err": "✖", "skip": "⏭"}
+    try:
+        "".join(fancy.values()).encode(console.encoding)
+        return fancy
+    except (UnicodeEncodeError, LookupError):
+        return {"info": "*", "ok": "+", "warn": "!", "err": "x", "skip": ">"}
+
+SYM = _symbols()
+
+def info(msg: str):
+    console.print(f"[cyan]{SYM['info']}[/] {msg}")
+
+def success(msg: str):
+    console.print(f"[green]{SYM['ok']}[/] {msg}")
+
+def warn(msg: str):
+    console.print(f"[yellow]{SYM['warn']}[/] [yellow]{msg}[/]")
+
+def error(msg: str):
+    console.print(f"[red]{SYM['err']}[/] [red]{msg}[/]")
+
+def main():
     args = init_args()
     config = load_config()
-    dbcon = init_db(Path(config["database"]["path"]))
-
-    working_directory = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
 
     if args.set_config:
         set_config_path(config, args.set_config)
@@ -24,14 +53,82 @@ def main():
         show_config(Path(config_path))
         return
 
-    if args.scan: scan_directory(dbcon, working_directory)
+    db_path = Path(config["database"]["path"])
+    dbcon = init_db(db_path)
+    if args.verbose:
+        console.print(f"[dim]Database: {db_path}[/]", soft_wrap=True)
 
-    if not args.scan: convert_directory(dbcon, working_directory, args)
+    target = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
+    if not target.exists():
+        error(f"Path not found: {target}")
+        return 1
+    video_files = collect_files(target)
+
+    if not video_files:
+        warn(f"No supported video files found in {target} (looking for {', '.join(SUPPORTED_EXTENSIONS)})")
+        return
+
+    if not check_dependencies():
+        return 1
+
+    mode = "Scanning" if args.scan else "Dry run of" if args.dry else "Converting"
+    noun = "file" if len(video_files) == 1 else "files"
+    console.print(Rule(f"[bold]fott[/] · {mode} {len(video_files)} {noun}", style="cyan"))
+    if args.verbose:
+        console.print(f"[dim]Target: {target.absolute()}[/]", soft_wrap=True)
+    if args.force:
+        warn("Force enabled: previously converted files will be converted again")
+
+    started = time.monotonic()
+    if args.scan: results = scan_directory(dbcon, video_files)
+    else: results = convert_directory(dbcon, video_files, args)
+    print_summary(results, time.monotonic() - started)
+
+    if results["cancelled"]: return 130
+    if results["failed"]: return 1
+    return 0
+
+def check_dependencies() -> bool:
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        error(f"Could not find {' and '.join(missing)} on your PATH")
+        console.print("  Install ffmpeg (includes ffprobe), then open a new terminal:")
+        console.print("    [bold]winget install -e --id Gyan.FFmpeg[/]  [dim](Windows)[/]")
+        console.print("  [dim]Other platforms: https://www.ffmpeg.org/download.html[/]")
+        return False
+    return True
+
+SUMMARY_LABELS = [
+    # (key, label, style)
+    ("converted", "converted", "green"),
+    ("dry_run", "passed dry run", "green"),
+    ("added", "added to database", "green"),
+    ("skipped", "skipped (already done)", "yellow"),
+    ("not_found", "no converted stream", "yellow"),
+    ("no_surround", "no 5.1 audio", "yellow"),
+    ("failed", "failed", "red"),
+    ("cancelled", "cancelled", "red"),
+]
+
+def print_summary(results: Counter, elapsed: float):
+    parts = [f"[{style}]{results[key]} {label}[/]" for key, label, style in SUMMARY_LABELS if results[key]]
+    minutes, seconds = divmod(int(elapsed), 60)
+    duration = f"{minutes}m {seconds:02d}s" if minutes else f"{elapsed:.1f}s"
+    console.print()
+    console.print(Rule(style="cyan"))
+    console.print("  ·  ".join(parts) + f"  [dim]({duration})[/]")
+
+def collect_files(target: Path) -> list[Path]:
+    """Return the supported video files at target (a single file or a directory), sorted by name."""
+    if target.is_file():
+        candidates = [target]
+    else:
+        candidates = sorted(p for p in target.iterdir() if p.is_file())
+    return [p for p in candidates if p.suffix.lower() in SUPPORTED_EXTENSIONS]
 
 def show_config(config_path: Path):
-    print("[Current Config]:", config_path, "\n")
-    with open(config_path, "r") as f:
-        print(f.read())
+    console.print(f"[bold]Config:[/] {config_path}\n", soft_wrap=True)
+    console.print(Syntax(config_path.read_text(encoding="utf-8"), "toml", theme="ansi_dark", background_color="default"))
 
 def load_config():
     data = (files("fott") / "config.toml").read_text()
@@ -75,77 +172,124 @@ def set_config_path(config, config_path: Path):
 
     base_config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
 
-    print("[Config Path Set]:", config_path)
+    success(f"Config path set to {config_path}")
 
-def scan_directory(dbcon, working_directory: Path):
+def file_header(index: int, total: int, src_file: Path):
+    console.print()
+    console.print(f"[cyan]\\[{index}/{total}][/] [bold]{src_file.name}[/]")
 
-    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory]
+class SkipFile(Exception):
+    """Raised to skip the current file with a reason, without counting it as a failure."""
+    def __init__(self, reason: str, result_key: str):
+        super().__init__(reason)
+        self.result_key = result_key
 
-    current_file_counter = 0
-    for src_file in file_list:
-        current_file_counter += 1
-        src_file = working_directory / src_file
+def run_batch(video_files: list[Path], process) -> Counter:
+    """Run process(src_file, index, total) -> result key for each file, so one bad file doesn't stop the batch."""
+    results = Counter()
+    for index, src_file in enumerate(video_files, start=1):
+        file_header(index, len(video_files), src_file)
+        try:
+            results[process(src_file, index, len(video_files))] += 1
+        except SkipFile as e:
+            warn(str(e))
+            results[e.result_key] += 1
+        except subprocess.CalledProcessError as e:
+            tool = Path(str(e.cmd[0])).stem
+            detail = (e.stderr or "").replace(str(src_file.absolute()), src_file.name).strip().splitlines()
+            error(f"{tool} failed (exit code {e.returncode})" + (f": {detail[-1]}" if detail else ""))
+            results["failed"] += 1
+        except (OSError, ValueError, KeyError) as e:
+            error(f"{type(e).__name__}: {e}")
+            results["failed"] += 1
+        except (KeyboardInterrupt, EOFError):
+            console.print()
+            warn("Cancelled")
+            results["cancelled"] += 1
+            break
+    return results
 
-        print("\n[Current File]:", src_file.name)
-        if not supported_format(src_file): continue
-        if previously_converted(dbcon, src_file): continue
+def scan_directory(dbcon, video_files: list[Path]) -> Counter:
+    def process(src_file: Path, index: int, total: int) -> str:
+        if previously_converted(dbcon, src_file):
+            return "skipped"
 
-        streams = ffprobe_to_json(src_file).get("streams")
-        for s in streams:
-            if s.get("tags").get("title") == STREAM_TITLE:
-                print("[Stream Found]: Added to database\n")
-                mark_done(dbcon, src_file)
+        streams = ffprobe_to_json(src_file).get("streams", [])
+        if any(s.get("tags", {}).get("title") == STREAM_TITLE for s in streams):
+            mark_done(dbcon, src_file)
+            success("Converted stream found, added to database")
+            return "added"
+        info("No converted stream found")
+        return "not_found"
 
-def supported_format(src_file: Path) -> bool:
-    if src_file.suffix not in SUPPORTED_EXTENSIONS:
-        print("[Warning]:", src_file.name, "File/Directory not supported, skipping...\n")
-        return False
-    return True
+    return run_batch(video_files, process)
 
-def convert_directory(dbcon, working_directory: Path, args: argparse.Namespace):
-
-    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory.name]
-    working_directory = working_directory if working_directory.is_dir() else working_directory.parent
-
-    current_file_counter = 0
-    for src_file in file_list:
-        current_file_counter += 1
-
-        src_file = working_directory / src_file
-
-        if not supported_format(src_file): continue
-
-        print(f"\n[{current_file_counter}/{len(file_list)}]")
-        print("[Current file]:\n\t", src_file)
-
-        if previously_converted(dbcon, src_file, args.force):
-            continue
+def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) -> Counter:
+    def process(src_file: Path, index: int, total: int) -> str:
+        if not args.force and previously_converted(dbcon, src_file):
+            return "skipped"
 
         full_path = src_file.absolute()
+        probe = ffprobe_to_json(full_path)
+        target_stream = check_for_candidates(probe)
 
-        info = ffprobe_to_json(full_path)
-        target_stream = check_for_candidates(info)
+        output_file = src_file.with_name(src_file.stem + "_converted.mkv")
+        info(f"Converting audio stream #{target_stream} to stereo")
 
-        output_file = Path(src_file)
-        output_file = output_file.with_name(output_file.stem + "_converted.mkv")
-        print("[Creating]:\n\t", output_file.name)
+        stream_count = len(probe["streams"])
+        duration = float(probe.get("format", {}).get("duration") or 0) or None
+        try:
+            with conversion_progress(index, total, duration) as on_progress:
+                convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry, on_progress)
+        except BaseException:
+            # Don't leave a half-written file behind on failure or Ctrl+C
+            try:
+                output_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
-        stream_count = len(info["streams"])
-        result = convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
+        if args.dry:
+            success("Dry run passed [dim](no file created, original left in place)[/]")
+            return "dry_run"
 
-        if result:
-            archive_file(src_file)
-            if not args.dry and output_file.exists():
-                output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
-                mark_done(dbcon, output_file, src_file)
-            else:
-                print("[Dry run] No file created")
+        archive_file(src_file)
+        output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
+        mark_done(dbcon, output_file, src_file)
+        success(f"Done: {output_file.name}")
+        return "converted"
 
-def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
+    return run_batch(video_files, process)
+
+@contextmanager
+def conversion_progress(index: int, total: int, duration: float | None):
+    """Show a bar for the current file and one for the whole batch; yields a callback taking seconds processed."""
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeRemainingColumn(compact=True),
+        TextColumn("[dim]{task.fields[speed]}[/]"),
+        console=console,
+        transient=True,
+    )
+    file_task = progress.add_task("  This file", total=duration, speed="")
+    overall_task = progress.add_task("  Overall  ", total=total, completed=index - 1, speed=f"{index}/{total}")
+
+    def on_progress(seconds: float, speed: str):
+        progress.update(file_task, completed=seconds, speed=speed)
+        if duration:
+            progress.update(overall_task, completed=index - 1 + min(seconds / duration, 1))
+
+    with progress:
+        yield on_progress
+
+def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False, on_progress=None):
     if not dry_run:
         cmd = [
             "ffmpeg",
-            "-hide_banner", "-loglevel", "error", "-stats",
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-nostats", "-progress", "pipe:1",
 
             "-i", input,
 
@@ -165,7 +309,8 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
     else:
         cmd = [
             "ffmpeg",
-            "-hide_banner", "-loglevel", "error", "-stats",
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-nostats", "-progress", "pipe:1",
             "-i", input,
 
             "-map", "0",
@@ -176,22 +321,49 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
             "-f", "null", "-"
         ]
 
-    result = subprocess.run(cmd, check=True)
-    return result
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+
+    # Drain stderr on a thread so a chatty ffmpeg can't block on a full pipe
+    stderr_lines = []
+    stderr_reader = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+    stderr_reader.start()
+
+    try:
+        # -progress writes key=value lines; out_time_us is how far into the file ffmpeg is
+        speed = ""
+        for line in proc.stdout:
+            key, _, value = line.strip().partition("=")
+            if key == "speed":
+                speed = value if value != "N/A" else ""
+            elif key in ("out_time_us", "out_time_ms") and value.isdigit() and on_progress:
+                on_progress(int(value) / 1_000_000, speed)
+        proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        stderr_reader.join(timeout=5)
+
+    if proc.returncode != 0:
+        # Windows reports negative exit codes as unsigned 32-bit values
+        returncode = proc.returncode - 2**32 if proc.returncode >= 2**31 else proc.returncode
+        raise subprocess.CalledProcessError(returncode, cmd, stderr="".join(stderr_lines))
 
 def archive_file(src_file_path: Path):
     archive_folder = src_file_path.parent / ARCHIVE_FOLDER_NAME
     archive_folder.mkdir(parents=True, exist_ok=True)
-    
+
     dst = archive_folder / src_file_path.name
     shutil.move(src_file_path, dst)
-    print("[Archived]:\n\t", src_file_path, "to", ARCHIVE_FOLDER_NAME)
+    console.print(f"[dim]  Original moved to {ARCHIVE_FOLDER_NAME}/{src_file_path.name}[/]")
 
 def ffprobe_to_json(file_path: Path):
     cmd = [
             "ffprobe",
             "-v", "error",
             "-show_streams",
+            "-show_format",
             "-select_streams", "a",
             "-print_format", "json",
             file_path
@@ -201,52 +373,40 @@ def ffprobe_to_json(file_path: Path):
 
 def check_for_candidates(stream_info):
     streams = stream_info["streams"]
-    stream_count = len([s for s in streams if s.get("channels") == 6])
 
-    target_stream = 0 # default stream if no other candidates exist
+    candidates = []
+    for audio_index, s in enumerate(streams):
+        if (s.get("channels") or 0) < 6:
+            continue
+        tags = s.get("tags", {})
+        candidates.append({
+            "index": audio_index,
+            "title": tags.get("title", "-"),
+            "lang": tags.get("language", "-"),
+            "codec": s.get("codec_name", "-"),
+            "channels": s.get("channel_layout") or str(s.get("channels")),
+        })
 
-    if stream_count > 1:
-        print("\nMultiple candidates detected, please choose target stream:\n")
-        
-        candidates = []
+    if not candidates:
+        raise SkipFile("No 5.1 audio stream found, skipping", "no_surround")
+    if len(candidates) == 1:
+        return candidates[0]["index"]
 
-        for audio_index, s in enumerate(streams):
-            if s.get("channels") < 6:
-                continue
+    table = Table(title="Multiple 5.1 streams found", title_justify="left", title_style="bold")
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("Title")
+    table.add_column("Language")
+    table.add_column("Codec", style="dim")
+    table.add_column("Channels", style="dim")
+    for c in candidates:
+        table.add_row(str(c["index"]), c["title"], c["lang"], c["codec"], c["channels"])
+    console.print(table)
 
-            tags = s.get("tags", {})
-            stream_details = {
-                "index": audio_index,
-                "title": tags.get("title", "missing info"),
-                "lang": tags.get("language", "missing info")
-            }
-            candidates.append(stream_details)
-        
-        valid_options = [o["index"] for o in candidates]
-        
-        while True:
-            for candidate in candidates:
-                print(
-                    "Stream #[", candidate["index"], "] :",
-                    "\nTitle: ", candidate["title"],
-                    "\nLanguage: ", candidate["lang"], "\n",
-                    sep=""
-                )
-
-            input_str = "Select Stream #"+ str(valid_options) + ":"
-            user_defined_target = int(input(input_str))
-
-            if user_defined_target in valid_options:
-                target_stream = user_defined_target
-                break
-            else:
-                print("Please select valid Stream # []")
-
-    return target_stream
+    valid_options = [str(c["index"]) for c in candidates]
+    return IntPrompt.ask("Select stream", console=console, choices=valid_options, default=int(valid_options[0]))
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    print("[Loaded Database]:", db_path)
 
     connection = sqlite3.connect(db_path)
     cursor = connection.cursor()
@@ -264,22 +424,14 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     connection.commit()
     return connection
 
-def previously_converted(dbcon, out_path: Path, force_convert: bool = False) -> bool:
-    if force_convert:
-        print("[Forced Conversion Enabled]")
-        return False
+def previously_converted(dbcon, out_path: Path) -> bool:
     stats = out_path.stat()
     params = (str(out_path), stats.st_size, stats.st_mtime_ns)
     res = dbcon.execute( "SELECT converted_at FROM fott WHERE out_path=? AND out_size=? AND out_mtime_ns=?", params )
-    rows = res.fetchall()
+    row = res.fetchone()
 
-    if rows:
-        print("[Warning]: File previously converted, skipping...")
-
-        for (converted_at,) in rows:
-            print("\tConversion Timestamp:", converted_at)
-            print("\tUse [-f] or [--force] to overwrite this!")
-
+    if row:
+        warn(f"Already converted on {row[0]}, skipping [dim](use -f to convert again)[/]")
         return True
 
     return False
@@ -298,6 +450,7 @@ def init_args() -> argparse.Namespace:
     parser.add_argument("-d", "--dry", help="Perform a dry run", action="store_true", default=False)
     parser.add_argument("-s", "--scan", help="Scan directory for previously converted files and add them to the database", action="store_true", default=False)
     parser.add_argument("-f", "--force", help="Overwrite existing conversions", action="store_true", default=False)
+    parser.add_argument("-v", "--verbose", help="Show extra startup details", action="store_true", default=False)
     parser.add_argument("--auto-delete", help="Auto delete original file after conversion", action="store_true", default=False)
     parser.add_argument("--config", help="Display current config and path", action="store_true", default=False)
     parser.add_argument("--set-config", help="Set config path", type=str, default=None)
@@ -305,4 +458,4 @@ def init_args() -> argparse.Namespace:
     return parser.parse_args()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

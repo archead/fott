@@ -1,6 +1,6 @@
 [project]
 name = "fott"
-version = "0.4.0"
+version = "0.5.0"
 description = "Automation tool for boosting dialog audio"
 authors = [
     {name = "Archead"}
@@ -9,7 +9,8 @@ license = {text = "GPL-3.0"}
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "tomli_w (>=1.2.0)"
+    "tomli_w (>=1.2.0)",
+    "rich (>=13.7.0)"
 ]
 
 [tool.poetry]
