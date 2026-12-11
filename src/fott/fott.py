@@ -134,12 +134,12 @@ def convert_directory(dbcon, working_directory: Path, args: argparse.Namespace):
         result = convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
 
         if result:
-            archive_file(src_file)
-            if not args.dry and output_file.exists():
+            if args.dry:
+                print("[Dry run] No file created, original left in place")
+            elif output_file.exists():
+                archive_file(src_file)
                 output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
                 mark_done(dbcon, output_file, src_file)
-            else:
-                print("[Dry run] No file created")
 
 def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
     if not dry_run:
