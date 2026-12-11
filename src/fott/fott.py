@@ -7,13 +7,8 @@ SUPPORTED_EXTENSIONS = [".mkv", ".mp4"]
 ARCHIVE_FOLDER_NAME = "fott_archive"
 
 def main():
-    print("\n[Starting fott...]")
-
     args = init_args()
     config = load_config()
-    dbcon = init_db(Path(config["database"]["path"]))
-
-    working_directory = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
 
     if args.set_config:
         set_config_path(config, args.set_config)
@@ -24,9 +19,33 @@ def main():
         show_config(Path(config_path))
         return
 
-    if args.scan: scan_directory(dbcon, working_directory)
+    if args.verbose: print("\n[Starting fott...]")
+    db_path = Path(config["database"]["path"])
+    dbcon = init_db(db_path)
+    if args.verbose: print("[Loaded Database]:", db_path)
 
-    if not args.scan: convert_directory(dbcon, working_directory, args)
+    target = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
+    if not target.exists():
+        print("[Error]: Path not found:", target)
+        return
+    video_files = collect_files(target)
+
+    if not video_files:
+        print("No supported video files found in", target, f"(looking for {', '.join(SUPPORTED_EXTENSIONS)})")
+        return
+
+    if args.force: print("[Forced Conversion Enabled]")
+
+    if args.scan: scan_directory(dbcon, video_files)
+    else: convert_directory(dbcon, video_files, args)
+
+def collect_files(target: Path) -> list[Path]:
+    """Return the supported video files at target (a single file or a directory), sorted by name."""
+    if target.is_file():
+        candidates = [target]
+    else:
+        candidates = sorted(p for p in target.iterdir() if p.is_file())
+    return [p for p in candidates if p.suffix.lower() in SUPPORTED_EXTENSIONS]
 
 def show_config(config_path: Path):
     print("[Current Config]:", config_path, "\n")
@@ -77,17 +96,9 @@ def set_config_path(config, config_path: Path):
 
     print("[Config Path Set]:", config_path)
 
-def scan_directory(dbcon, working_directory: Path):
-
-    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory]
-
-    current_file_counter = 0
-    for src_file in file_list:
-        current_file_counter += 1
-        src_file = working_directory / src_file
-
+def scan_directory(dbcon, video_files: list[Path]):
+    for src_file in video_files:
         print("\n[Current File]:", src_file.name)
-        if not supported_format(src_file): continue
         if previously_converted(dbcon, src_file): continue
 
         streams = ffprobe_to_json(src_file).get("streams")
@@ -96,29 +107,12 @@ def scan_directory(dbcon, working_directory: Path):
                 print("[Stream Found]: Added to database\n")
                 mark_done(dbcon, src_file)
 
-def supported_format(src_file: Path) -> bool:
-    if src_file.suffix not in SUPPORTED_EXTENSIONS:
-        print("[Warning]:", src_file.name, "File/Directory not supported, skipping...\n")
-        return False
-    return True
-
-def convert_directory(dbcon, working_directory: Path, args: argparse.Namespace):
-
-    file_list = os.listdir(working_directory) if working_directory.is_dir() else [working_directory.name]
-    working_directory = working_directory if working_directory.is_dir() else working_directory.parent
-
-    current_file_counter = 0
-    for src_file in file_list:
-        current_file_counter += 1
-
-        src_file = working_directory / src_file
-
-        if not supported_format(src_file): continue
-
-        print(f"\n[{current_file_counter}/{len(file_list)}]")
+def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace):
+    for current_file_counter, src_file in enumerate(video_files, start=1):
+        print(f"\n[{current_file_counter}/{len(video_files)}]")
         print("[Current file]:\n\t", src_file)
 
-        if previously_converted(dbcon, src_file, args.force):
+        if not args.force and previously_converted(dbcon, src_file):
             continue
 
         full_path = src_file.absolute()
@@ -182,7 +176,7 @@ def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int
 def archive_file(src_file_path: Path):
     archive_folder = src_file_path.parent / ARCHIVE_FOLDER_NAME
     archive_folder.mkdir(parents=True, exist_ok=True)
-    
+
     dst = archive_folder / src_file_path.name
     shutil.move(src_file_path, dst)
     print("[Archived]:\n\t", src_file_path, "to", ARCHIVE_FOLDER_NAME)
@@ -207,7 +201,7 @@ def check_for_candidates(stream_info):
 
     if stream_count > 1:
         print("\nMultiple candidates detected, please choose target stream:\n")
-        
+
         candidates = []
 
         for audio_index, s in enumerate(streams):
@@ -221,9 +215,9 @@ def check_for_candidates(stream_info):
                 "lang": tags.get("language", "missing info")
             }
             candidates.append(stream_details)
-        
+
         valid_options = [o["index"] for o in candidates]
-        
+
         while True:
             for candidate in candidates:
                 print(
@@ -246,7 +240,6 @@ def check_for_candidates(stream_info):
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    print("[Loaded Database]:", db_path)
 
     connection = sqlite3.connect(db_path)
     cursor = connection.cursor()
@@ -264,10 +257,7 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     connection.commit()
     return connection
 
-def previously_converted(dbcon, out_path: Path, force_convert: bool = False) -> bool:
-    if force_convert:
-        print("[Forced Conversion Enabled]")
-        return False
+def previously_converted(dbcon, out_path: Path) -> bool:
     stats = out_path.stat()
     params = (str(out_path), stats.st_size, stats.st_mtime_ns)
     res = dbcon.execute( "SELECT converted_at FROM fott WHERE out_path=? AND out_size=? AND out_mtime_ns=?", params )
@@ -298,6 +288,7 @@ def init_args() -> argparse.Namespace:
     parser.add_argument("-d", "--dry", help="Perform a dry run", action="store_true", default=False)
     parser.add_argument("-s", "--scan", help="Scan directory for previously converted files and add them to the database", action="store_true", default=False)
     parser.add_argument("-f", "--force", help="Overwrite existing conversions", action="store_true", default=False)
+    parser.add_argument("-v", "--verbose", help="Show extra startup details", action="store_true", default=False)
     parser.add_argument("--auto-delete", help="Auto delete original file after conversion", action="store_true", default=False)
     parser.add_argument("--config", help="Display current config and path", action="store_true", default=False)
     parser.add_argument("--set-config", help="Set config path", type=str, default=None)
