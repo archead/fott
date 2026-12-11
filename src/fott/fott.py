@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.rule import Rule
+from rich.prompt import IntPrompt
 
 STREAM_TITLE = "Stereo (Boosted Dialogue)"
 SUPPORTED_EXTENSIONS = [".mkv", ".mp4"]
@@ -58,12 +59,15 @@ def main():
     target = Path.cwd() if args.target_dir == "" else Path(args.target_dir)
     if not target.exists():
         error(f"Path not found: {target}")
-        return
+        return 1
     video_files = collect_files(target)
 
     if not video_files:
         warn(f"No supported video files found in {target} (looking for {', '.join(SUPPORTED_EXTENSIONS)})")
         return
+
+    if not check_dependencies():
+        return 1
 
     mode = "Scanning" if args.scan else "Dry run of" if args.dry else "Converting"
     noun = "file" if len(video_files) == 1 else "files"
@@ -78,6 +82,20 @@ def main():
     else: results = convert_directory(dbcon, video_files, args)
     print_summary(results, time.monotonic() - started)
 
+    if results["cancelled"]: return 130
+    if results["failed"]: return 1
+    return 0
+
+def check_dependencies() -> bool:
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        error(f"Could not find {' and '.join(missing)} on your PATH")
+        console.print("  Install ffmpeg (includes ffprobe), then open a new terminal:")
+        console.print("    [bold]winget install -e --id Gyan.FFmpeg[/]  [dim](Windows)[/]")
+        console.print("  [dim]Other platforms: https://www.ffmpeg.org/download.html[/]")
+        return False
+    return True
+
 SUMMARY_LABELS = [
     # (key, label, style)
     ("converted", "converted", "green"),
@@ -85,7 +103,9 @@ SUMMARY_LABELS = [
     ("added", "added to database", "green"),
     ("skipped", "skipped (already done)", "yellow"),
     ("not_found", "no converted stream", "yellow"),
+    ("no_surround", "no 5.1 audio", "yellow"),
     ("failed", "failed", "red"),
+    ("cancelled", "cancelled", "red"),
 ]
 
 def print_summary(results: Counter, elapsed: float):
@@ -156,56 +176,83 @@ def file_header(index: int, total: int, src_file: Path):
     console.print()
     console.print(f"[cyan]\\[{index}/{total}][/] [bold]{src_file.name}[/]")
 
-def scan_directory(dbcon, video_files: list[Path]) -> Counter:
+class SkipFile(Exception):
+    """Raised to skip the current file with a reason, without counting it as a failure."""
+    def __init__(self, reason: str, result_key: str):
+        super().__init__(reason)
+        self.result_key = result_key
+
+def run_batch(video_files: list[Path], process) -> Counter:
+    """Run process(src_file) -> result key for each file, so one bad file doesn't stop the batch."""
     results = Counter()
     for index, src_file in enumerate(video_files, start=1):
         file_header(index, len(video_files), src_file)
-        if previously_converted(dbcon, src_file):
-            results["skipped"] += 1
-            continue
-
-        streams = ffprobe_to_json(src_file).get("streams")
-        if any(s.get("tags").get("title") == STREAM_TITLE for s in streams):
-            mark_done(dbcon, src_file)
-            success("Converted stream found, added to database")
-            results["added"] += 1
-        else:
-            info("No converted stream found")
-            results["not_found"] += 1
+        try:
+            results[process(src_file)] += 1
+        except SkipFile as e:
+            warn(str(e))
+            results[e.result_key] += 1
+        except subprocess.CalledProcessError as e:
+            tool = Path(str(e.cmd[0])).stem
+            detail = (e.stderr or "").replace(str(src_file.absolute()), src_file.name).strip().splitlines()
+            error(f"{tool} failed (exit code {e.returncode})" + (f": {detail[-1]}" if detail else ""))
+            results["failed"] += 1
+        except (OSError, ValueError, KeyError) as e:
+            error(f"{type(e).__name__}: {e}")
+            results["failed"] += 1
+        except (KeyboardInterrupt, EOFError):
+            console.print()
+            warn("Cancelled")
+            results["cancelled"] += 1
+            break
     return results
 
-def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) -> Counter:
-    results = Counter()
-    for index, src_file in enumerate(video_files, start=1):
-        file_header(index, len(video_files), src_file)
+def scan_directory(dbcon, video_files: list[Path]) -> Counter:
+    def process(src_file: Path) -> str:
+        if previously_converted(dbcon, src_file):
+            return "skipped"
 
+        streams = ffprobe_to_json(src_file).get("streams", [])
+        if any(s.get("tags", {}).get("title") == STREAM_TITLE for s in streams):
+            mark_done(dbcon, src_file)
+            success("Converted stream found, added to database")
+            return "added"
+        info("No converted stream found")
+        return "not_found"
+
+    return run_batch(video_files, process)
+
+def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) -> Counter:
+    def process(src_file: Path) -> str:
         if not args.force and previously_converted(dbcon, src_file):
-            results["skipped"] += 1
-            continue
+            return "skipped"
 
         full_path = src_file.absolute()
-
         probe = ffprobe_to_json(full_path)
         target_stream = check_for_candidates(probe)
 
-        output_file = Path(src_file)
-        output_file = output_file.with_name(output_file.stem + "_converted.mkv")
+        output_file = src_file.with_name(src_file.stem + "_converted.mkv")
         info(f"Converting audio stream #{target_stream} to stereo")
 
         stream_count = len(probe["streams"])
-        result = convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
+        try:
+            convert_to_stereo(full_path, target_stream, stream_count, STREAM_TITLE, output_file, args.dry)
+        except BaseException:
+            # Don't leave a half-written file behind on failure or Ctrl+C
+            output_file.unlink(missing_ok=True)
+            raise
 
-        if result:
-            if args.dry:
-                success("Dry run passed [dim](no file created, original left in place)[/]")
-                results["dry_run"] += 1
-            elif output_file.exists():
-                archive_file(src_file)
-                output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
-                mark_done(dbcon, output_file, src_file)
-                success(f"Done: {output_file.name}")
-                results["converted"] += 1
-    return results
+        if args.dry:
+            success("Dry run passed [dim](no file created, original left in place)[/]")
+            return "dry_run"
+
+        archive_file(src_file)
+        output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
+        mark_done(dbcon, output_file, src_file)
+        success(f"Done: {output_file.name}")
+        return "converted"
+
+    return run_batch(video_files, process)
 
 def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
     if not dry_run:
@@ -281,8 +328,10 @@ def check_for_candidates(stream_info):
             "channels": s.get("channel_layout") or str(s.get("channels")),
         })
 
-    if len(candidates) <= 1:
-        return 0 # default stream if no other candidates exist
+    if not candidates:
+        raise SkipFile("No 5.1 audio stream found, skipping", "no_surround")
+    if len(candidates) == 1:
+        return candidates[0]["index"]
 
     table = Table(title="Multiple 5.1 streams found", title_justify="left", title_style="bold")
     table.add_column("#", style="cyan", justify="right")
@@ -294,12 +343,8 @@ def check_for_candidates(stream_info):
         table.add_row(str(c["index"]), c["title"], c["lang"], c["codec"], c["channels"])
     console.print(table)
 
-    valid_options = [c["index"] for c in candidates]
-    while True:
-        user_defined_target = int(console.input(f"Select stream [cyan]{valid_options}[/]: "))
-        if user_defined_target in valid_options:
-            return user_defined_target
-        error(f"Please choose one of {valid_options}")
+    valid_options = [str(c["index"]) for c in candidates]
+    return IntPrompt.ask("Select stream", console=console, choices=valid_options, default=int(valid_options[0]))
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -354,4 +399,4 @@ def init_args() -> argparse.Namespace:
     return parser.parse_args()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
