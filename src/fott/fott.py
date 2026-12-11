@@ -1,4 +1,5 @@
-import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w
+import sqlite3, os, subprocess, json, argparse, shutil, tomllib, tomli_w, time
+from collections import Counter
 from pathlib import Path
 from importlib.resources import files
 
@@ -72,8 +73,28 @@ def main():
     if args.force:
         warn("Force enabled: previously converted files will be converted again")
 
-    if args.scan: scan_directory(dbcon, video_files)
-    else: convert_directory(dbcon, video_files, args)
+    started = time.monotonic()
+    if args.scan: results = scan_directory(dbcon, video_files)
+    else: results = convert_directory(dbcon, video_files, args)
+    print_summary(results, time.monotonic() - started)
+
+SUMMARY_LABELS = [
+    # (key, label, style)
+    ("converted", "converted", "green"),
+    ("dry_run", "passed dry run", "green"),
+    ("added", "added to database", "green"),
+    ("skipped", "skipped (already done)", "yellow"),
+    ("not_found", "no converted stream", "yellow"),
+    ("failed", "failed", "red"),
+]
+
+def print_summary(results: Counter, elapsed: float):
+    parts = [f"[{style}]{results[key]} {label}[/]" for key, label, style in SUMMARY_LABELS if results[key]]
+    minutes, seconds = divmod(int(elapsed), 60)
+    duration = f"{minutes}m {seconds:02d}s" if minutes else f"{elapsed:.1f}s"
+    console.print()
+    console.print(Rule(style="cyan"))
+    console.print("  ·  ".join(parts) + f"  [dim]({duration})[/]")
 
 def collect_files(target: Path) -> list[Path]:
     """Return the supported video files at target (a single file or a directory), sorted by name."""
@@ -135,22 +156,31 @@ def file_header(index: int, total: int, src_file: Path):
     console.print()
     console.print(f"[cyan]\\[{index}/{total}][/] [bold]{src_file.name}[/]")
 
-def scan_directory(dbcon, video_files: list[Path]):
+def scan_directory(dbcon, video_files: list[Path]) -> Counter:
+    results = Counter()
     for index, src_file in enumerate(video_files, start=1):
         file_header(index, len(video_files), src_file)
-        if previously_converted(dbcon, src_file): continue
+        if previously_converted(dbcon, src_file):
+            results["skipped"] += 1
+            continue
 
         streams = ffprobe_to_json(src_file).get("streams")
-        for s in streams:
-            if s.get("tags").get("title") == STREAM_TITLE:
-                success("Converted stream found, added to database")
-                mark_done(dbcon, src_file)
+        if any(s.get("tags").get("title") == STREAM_TITLE for s in streams):
+            mark_done(dbcon, src_file)
+            success("Converted stream found, added to database")
+            results["added"] += 1
+        else:
+            info("No converted stream found")
+            results["not_found"] += 1
+    return results
 
-def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace):
+def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace) -> Counter:
+    results = Counter()
     for index, src_file in enumerate(video_files, start=1):
         file_header(index, len(video_files), src_file)
 
         if not args.force and previously_converted(dbcon, src_file):
+            results["skipped"] += 1
             continue
 
         full_path = src_file.absolute()
@@ -168,11 +198,14 @@ def convert_directory(dbcon, video_files: list[Path], args: argparse.Namespace):
         if result:
             if args.dry:
                 success("Dry run passed [dim](no file created, original left in place)[/]")
+                results["dry_run"] += 1
             elif output_file.exists():
                 archive_file(src_file)
                 output_file = output_file.rename(src_file.with_name(src_file.stem + ".mkv"))
                 mark_done(dbcon, output_file, src_file)
                 success(f"Done: {output_file.name}")
+                results["converted"] += 1
+    return results
 
 def convert_to_stereo(input: Path, target_stream: int, target_output_stream: int, stream_title: str, output: Path, dry_run: bool = False):
     if not dry_run:
